@@ -480,6 +480,54 @@ void computeKKfootAndBodyForce(MatrixXd& XYZ,
     return;
 }
 
+void computeKKfootAndBodyForceSparse(MatrixXd& XYZ,
+                               MatrixXi& elem2n, VectorXd& elemE, VectorXd& elemv, VectorXd& elemRho,
+                               SparseMatrix<double>* KKfoot, VectorXd* Q){
+    // Same as computeKKfootAndBodyForce, but the global stiffness matrix is
+    // assembled directly as a sparse matrix, so the dense (3*nnode)^2 matrix is
+    // never created. Each element adds its 24 x 24 stiffness as (row, col, value)
+    // triplets; setFromTriplets sums the triplets that share a position, which is
+    // the same operation as the += in the dense assembly. No estimate of the
+    // number of non-zeros is needed.
+    // XYZ: x, y, z coordinate of nodes
+    // elem2n: n_elem by 8 matrix(i,j), # of jth node in the ith element
+    // elemE: young's modulus of the elements
+    // elemv: poission's ratio of the elements
+    // KKfoot: must be sized (3*nnode, 3*nnode) by the caller
+    int dimKK = 3*XYZ.rows();
+    (*Q) = VectorXd::Zero(dimKK);
+    std::vector<Triplet<double>> tripletList;
+    tripletList.reserve((size_t)elem2n.rows() * 24 * 24);
+    for (int i=0; i < elem2n.rows(); i++){
+        MatrixXd xyzLocal = MatrixXd::Zero(8,3);
+        VectorXi nGlobal(24);
+        VectorXi nGlobalVertical(8);
+        for (int j=0; j<8; j++){
+            xyzLocal(j, 0) = XYZ(elem2n(i,j),0);
+            xyzLocal(j, 1) = XYZ(elem2n(i,j),1);
+            xyzLocal(j, 2) = XYZ(elem2n(i,j),2);
+            nGlobal(j*3+0) = elem2n(i,j)*3 + 0;
+            nGlobal(j*3+1) = elem2n(i,j)*3 + 1;
+            nGlobal(j*3+2) = elem2n(i,j)*3 + 2;
+            nGlobalVertical(j) = elem2n(i,j)*3 + 2;
+        }
+        MatrixXd kkLocal(24,24);
+        double vol = 0.0;
+        computeKLocalLE8nodeBrickAndVolume(xyzLocal, elemE(i), elemv(i),
+                                           &kkLocal, &vol);
+        for (int j=0; j<8; j++){
+            (*Q)((int)nGlobalVertical(j)) = (*Q)((int)nGlobalVertical(j)) - elemRho(i) * vol/8.0;
+        }
+        for (int j=0; j<24; j++){
+            for(int k=0; k<24; k++){
+                tripletList.push_back(Triplet<double>((int)nGlobal(j), (int)nGlobal(k), kkLocal(j,k)));
+            }
+        }
+    }
+    (*KKfoot).setFromTriplets(tripletList.begin(), tripletList.end());
+    return;
+}
+
 void shape3d(VectorXd nat, MatrixXd xyz, VectorXd* N, MatrixXd* dNdx){
     MatrixXd natnode(3,8);
     natnode << -1, +1, +1, -1, -1, +1, +1, -1,

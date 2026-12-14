@@ -19,8 +19,15 @@ extern "C" {
         double* dispX, double* dispY, double* dispZ,
         double lim_t_int, double lim_c_int,
         const char* solver, int print_iteration,
-        double* result_array
+        double* result_array,
+        int sparse_assembly
     ) {
+        // sparse_assembly = 0 (default): the building stiffness matrix is assembled
+        // as a dense matrix and converted to sparse afterwards (fast, but needs
+        // (3*nnode)^2 doubles of memory).
+        // sparse_assembly = 1: the building stiffness matrix and the soil matrices
+        // Ks and Lstar are assembled directly as sparse matrices (slower, but the
+        // memory scales with the number of non-zeros). The results are the same.
 
         #ifdef PRINT_INT_RESULTS
         std::cout << "ASRE run starts" << std::endl;
@@ -81,46 +88,14 @@ extern "C" {
         std::cout << interElemNode.block(0,0,10,4) << std::endl;
         #endif
 
-        // Initialize some matrices and vectors
-        // Stiffness
-        SparseMatrix<double> KKfoot(3*nnode, 3*nnode);
-        # ifdef PRINT_INT_RESULTS
-        std::cout << "Initialize SparseMatrix KKfoot" << std::endl;
-        #endif
-        MatrixXd KKfootDense = MatrixXd::Zero(3*nnode, 3*nnode);
-        # ifdef PRINT_INT_RESULTS
-        std::cout << "Initialize DenseMatrix KKfootDense" << std::endl;
-        #endif
         // Self weight
         VectorXd Q = VectorXd::Zero(3*nnode);
-        # ifdef PRINT_INT_RESULTS
-        std::cout << "Initialize KKfoot and Q" << std::endl;
-        #endif
         // Element elastic modulus
         VectorXd eleE = VectorXd::Ones(nelem) * buildingE;
         // Element poisson's ratio
         VectorXd eleNu = VectorXd::Ones(nelem) * buildingNu;
         // Element density
         VectorXd eleRho = VectorXd::Ones(nelem) * buildingRho;
-        
-        // Compute the building stiffness matrix and self weight vector
-        #ifdef PRINT_INT_RESULTS
-        auto start = high_resolution_clock::now();
-        std::cout << "Start to computeKKfootAndBodyForce" << std::endl;
-        #endif
-        computeKKfootAndBodyForce(wholeNodesXYZ, wholeElemNode, eleE, eleNu, eleRho, &KKfootDense, &Q);
-        #ifdef PRINT_INT_RESULTS
-        std::cout << "After computeKKfootAndBodyForce" << std::endl;
-        #endif
-        MatrixXd KKfootDenseT = KKfootDense.transpose();
-        KKfootDense = 0.5*(KKfootDense+KKfootDenseT);
-        KKfootDenseT.resize(0,0);
-        #ifdef PRINT_INT_RESULTS
-        auto stop = high_resolution_clock::now();
-        auto duration = duration_cast<microseconds>(stop - start);
-        std::cout << "Time taken by computeKKfootAndBodyForce: "
-            << duration.count() << " microseconds" << std::endl;
-        #endif
 
         // The noda id is not continuous in wholeElemNode due to removal of some nodes
         // for meshing openings. We need to find the mapping from the node id in wholeElemNode
@@ -128,15 +103,95 @@ extern "C" {
         std::vector<int> newNodeInd;
         std::vector<int> newNodeDOF;
         std::vector<int> nodeOldToNew = std::vector<int>(wholeNodesXYZ.rows(),-1);
-        findNewNodes(wholeElemNode, newNodeInd, newNodeDOF, nodeOldToNew);
 
-        // Reorder the stiffness matrix
-        MatrixXd openKKfoot = KKfootDense(newNodeDOF, newNodeDOF);
-        KKfootDense.resize(0,0); // free memory
-        SparseMatrix<double> openKKfootSparse = openKKfoot.sparseView(); // Create a sparse matrix
-        openKKfoot.resize(0,0); // free memory
+        // Building stiffness matrix (used DOFs only) and self weight vector
+        SparseMatrix<double> openKKfootSparse;
+        VectorXd openQ;
+
+        #ifdef PRINT_INT_RESULTS
+        auto start = high_resolution_clock::now();
+        auto stop = high_resolution_clock::now();
+        auto duration = duration_cast<microseconds>(stop - start);
+        #endif
+
+        if (sparse_assembly == 0) {
+            // ---------------dense assembly (original)-----------------------------
+            MatrixXd KKfootDense = MatrixXd::Zero(3*nnode, 3*nnode);
+            # ifdef PRINT_INT_RESULTS
+            std::cout << "Initialize DenseMatrix KKfootDense" << std::endl;
+            #endif
+            // Compute the building stiffness matrix and self weight vector
+            #ifdef PRINT_INT_RESULTS
+            start = high_resolution_clock::now();
+            std::cout << "Start to computeKKfootAndBodyForce" << std::endl;
+            #endif
+            computeKKfootAndBodyForce(wholeNodesXYZ, wholeElemNode, eleE, eleNu, eleRho, &KKfootDense, &Q);
+            #ifdef PRINT_INT_RESULTS
+            std::cout << "After computeKKfootAndBodyForce" << std::endl;
+            #endif
+            MatrixXd KKfootDenseT = KKfootDense.transpose();
+            KKfootDense = 0.5*(KKfootDense+KKfootDenseT);
+            KKfootDenseT.resize(0,0);
+            #ifdef PRINT_INT_RESULTS
+            stop = high_resolution_clock::now();
+            duration = duration_cast<microseconds>(stop - start);
+            std::cout << "Time taken by computeKKfootAndBodyForce: "
+                << duration.count() << " microseconds" << std::endl;
+            #endif
+
+            findNewNodes(wholeElemNode, newNodeInd, newNodeDOF, nodeOldToNew);
+
+            // Reorder the stiffness matrix
+            MatrixXd openKKfoot = KKfootDense(newNodeDOF, newNodeDOF);
+            KKfootDense.resize(0,0); // free memory
+            openKKfootSparse = openKKfoot.sparseView(); // Create a sparse matrix
+            openKKfoot.resize(0,0); // free memory
+        }
+        else {
+            // ---------------sparse assembly-----------------------------
+            SparseMatrix<double> KKfootSparse(3*nnode, 3*nnode);
+            #ifdef PRINT_INT_RESULTS
+            start = high_resolution_clock::now();
+            std::cout << "Start to computeKKfootAndBodyForceSparse" << std::endl;
+            #endif
+            computeKKfootAndBodyForceSparse(wholeNodesXYZ, wholeElemNode, eleE, eleNu, eleRho, &KKfootSparse, &Q);
+            SparseMatrix<double> KKfootSparseT = KKfootSparse.transpose();
+            KKfootSparse = 0.5*(KKfootSparse+KKfootSparseT);
+            KKfootSparseT.resize(0,0);
+            #ifdef PRINT_INT_RESULTS
+            stop = high_resolution_clock::now();
+            duration = duration_cast<microseconds>(stop - start);
+            std::cout << "Time taken by computeKKfootAndBodyForceSparse: "
+                << duration.count() << " microseconds" << std::endl;
+            #endif
+
+            findNewNodes(wholeElemNode, newNodeInd, newNodeDOF, nodeOldToNew);
+
+            // Reorder the stiffness matrix: keep the rows and columns in newNodeDOF,
+            // renumbered to their position in newNodeDOF (same as KKfootDense(newNodeDOF, newNodeDOF))
+            std::vector<int> dofOldToNew(3*nnode, -1);
+            for (int i = 0; i < newNodeDOF.size(); i++){
+                dofOldToNew[newNodeDOF[i]] = i;
+            }
+            std::vector<Triplet<double>> tripletList;
+            tripletList.reserve(KKfootSparse.nonZeros());
+            for (int k = 0; k < KKfootSparse.outerSize(); k++){
+                for (SparseMatrix<double>::InnerIterator it(KKfootSparse, k); it; ++it){
+                    int newRow = dofOldToNew[it.row()];
+                    int newCol = dofOldToNew[it.col()];
+                    if (newRow >= 0 && newCol >= 0){
+                        tripletList.push_back(Triplet<double>(newRow, newCol, it.value()));
+                    }
+                }
+            }
+            KKfootSparse.resize(0,0); // free memory
+            openKKfootSparse.resize(newNodeDOF.size(), newNodeDOF.size());
+            openKKfootSparse.setFromTriplets(tripletList.begin(), tripletList.end());
+            std::vector<Triplet<double>>().swap(tripletList); // free memory
+            openKKfootSparse.prune(0.0); // drop exact zeros, as sparseView() does in the dense path
+        }
         // Reorder the self weight vector
-        VectorXd openQ = Q(newNodeDOF);
+        openQ = Q(newNodeDOF);
         Q.resize(0); // free memory
 
         // Assemble the greenfield ground displacement vector
@@ -253,11 +308,30 @@ extern "C" {
         #endif
 
         // Assemble the matrices in ASRE solver
-        MatrixXd Ks = MatrixXd::Zero(newNodeDOF.size(), newNodeDOF.size());
         MatrixXd FLEX_inv = FLEX.inverse();
-        Ks(groundNodeDOF, groundNodeDOF) = FLEX_inv;
-        SparseMatrix<double> KsSparse = Ks.sparseView();
-        Ks.resize(0,0);
+        SparseMatrix<double> KsSparse;
+        if (sparse_assembly == 0) {
+            MatrixXd Ks = MatrixXd::Zero(newNodeDOF.size(), newNodeDOF.size());
+            Ks(groundNodeDOF, groundNodeDOF) = FLEX_inv;
+            KsSparse = Ks.sparseView();
+            Ks.resize(0,0);
+        }
+        else {
+            // Place FLEX_inv at the ground DOFs directly in a sparse matrix
+            // (same as Ks(groundNodeDOF, groundNodeDOF) = FLEX_inv followed by sparseView())
+            std::vector<Triplet<double>> tripletList;
+            tripletList.reserve((size_t)groundNodeDOF.size() * groundNodeDOF.size());
+            for (int j = 0; j < groundNodeDOF.size(); j++){
+                for (int i = 0; i < groundNodeDOF.size(); i++){
+                    if (FLEX_inv(i,j) != 0.0){
+                        tripletList.push_back(Triplet<double>(groundNodeDOF[i], groundNodeDOF[j], FLEX_inv(i,j)));
+                    }
+                }
+            }
+            KsSparse.resize(newNodeDOF.size(), newNodeDOF.size());
+            KsSparse.setFromTriplets(tripletList.begin(), tripletList.end());
+        }
+        FLEX_inv.resize(0,0); // free memory
 
         SparseMatrix<double> Amatrix = KsSparse + openKKfootSparse;
         #ifdef PRINT_INT_RESULTS
@@ -278,16 +352,38 @@ extern "C" {
         std::cout << patchArea(seqN(0,50)) << std::endl;
         #endif
         VectorXd Kstar = VectorXd::Zero(newNodeDOF.size());
-        MatrixXd Lstar = MatrixXd::Zero(newNodeDOF.size(), newNodeDOF.size());
-        Lstar(groundNodeDOF, groundNodeDOF) = FLEX;
         SparseMatrix<double>Stiffness = openKKfootSparse;
-        for (int i=0; i<groundNodeDOF.size(); i++){
-            Kstar(groundNodeDOF[i]) = 1.0/FLEX(i,i); 
-            Lstar(groundNodeDOF[i],groundNodeDOF[i]) = 0.0; 
-            Stiffness.coeffRef(groundNodeDOF[i],groundNodeDOF[i]) += Kstar(groundNodeDOF[i]);
+        SparseMatrix<double>LstarSparse;
+        if (sparse_assembly == 0) {
+            MatrixXd Lstar = MatrixXd::Zero(newNodeDOF.size(), newNodeDOF.size());
+            Lstar(groundNodeDOF, groundNodeDOF) = FLEX;
+            for (int i=0; i<groundNodeDOF.size(); i++){
+                Kstar(groundNodeDOF[i]) = 1.0/FLEX(i,i);
+                Lstar(groundNodeDOF[i],groundNodeDOF[i]) = 0.0;
+                Stiffness.coeffRef(groundNodeDOF[i],groundNodeDOF[i]) += Kstar(groundNodeDOF[i]);
+            }
+            LstarSparse = Lstar.sparseView();
+            Lstar.resize(0,0);
         }
-        SparseMatrix<double>LstarSparse = Lstar.sparseView();
-        Lstar.resize(0,0);
+        else {
+            for (int i=0; i<groundNodeDOF.size(); i++){
+                Kstar(groundNodeDOF[i]) = 1.0/FLEX(i,i);
+                Stiffness.coeffRef(groundNodeDOF[i],groundNodeDOF[i]) += Kstar(groundNodeDOF[i]);
+            }
+            // Place FLEX with a zero diagonal at the ground DOFs directly in a sparse matrix
+            // (same as the dense Lstar followed by sparseView())
+            std::vector<Triplet<double>> tripletList;
+            tripletList.reserve((size_t)groundNodeDOF.size() * groundNodeDOF.size());
+            for (int j = 0; j < groundNodeDOF.size(); j++){
+                for (int i = 0; i < groundNodeDOF.size(); i++){
+                    if (i != j && FLEX(i,j) != 0.0){
+                        tripletList.push_back(Triplet<double>(groundNodeDOF[i], groundNodeDOF[j], FLEX(i,j)));
+                    }
+                }
+            }
+            LstarSparse.resize(newNodeDOF.size(), newNodeDOF.size());
+            LstarSparse.setFromTriplets(tripletList.begin(), tripletList.end());
+        }
         VectorXd uinc;
         if (solver == std::string("elastic")){
             // ---------------elastic solution-----------------------------
