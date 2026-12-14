@@ -8,7 +8,11 @@ import _ctypes
 class ASRE_3D_solid_model:
     def __init__(self, building_node_coords, building_elements,
                   interface_node_coords, interface_elements,
-                 solver = 'elasto-plastic'):
+                 solver = 'elasto-plastic', sparse_assembly = False):
+        # sparse_assembly : bool, optional
+        #     If True, the building stiffness matrix is assembled directly as a
+        #     sparse matrix in the cpp library. This needs much less memory for
+        #     large meshes, at some cost in speed. Default False (dense assembly).
         if building_elements.dtype != np.int32:
             building_elements = building_elements.astype(np.int32)
         if interface_elements.dtype != np.int32:
@@ -22,6 +26,7 @@ class ASRE_3D_solid_model:
         #     Eb, nu, rho
         # )
         self.solver = solver
+        self.sparse_assembly = sparse_assembly
         self.asre_dll = self._import_dll()
         # Create a temp dir
         # self.run_dir = run_dir
@@ -179,6 +184,7 @@ class ASRE_3D_solid_model:
             c_char_p, # solver
             c_int, # print_iteration
             POINTER(c_double), # result array
+            c_int, # sparse_assembly
         ]
         c_lib.run.restype = c_int
         # Define the argument and return types of the calculateStrain function
@@ -341,7 +347,8 @@ class ASRE_3D_solid_model:
                 self.lim_c_int,
                 self.solver,
                 print_iteration,
-                self.result_array_ptr
+                self.result_array_ptr,
+                int(bool(getattr(self, 'sparse_assembly', False)))
             )
 
             self.result = result
